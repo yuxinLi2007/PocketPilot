@@ -1,0 +1,45 @@
+# ---- 凭据：绝不入库 ----
+# 板端 WiFi 密码、服务端地址、入库令牌都在这里
+firmware/include/secrets.h
+firmware/src/secrets.h
+.env
+*.env
+# 注意：.env.example 不受上面的 *.env 影响（它结尾是 .example），可以正常入库
+
+# ---- 运行期数据 ----
+# 数据库文件按扩展名排掉，目录本身也一起排（避免空目录里再放别的东西）
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+server/data/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# ---- PlatformIO 构建产物 ----
+.pio/
+firmware/.pio/
+.pioenvs/
+.piolibdeps/
+
+# ---- 日志 ----
+*.log
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 临时工作区：补丁脚本、串口/服务端日志、隔离测试库 ----
+# 这些是排查过程的一次性产物，不是项目交付物，不入库
+.scratch/
+
+# ---- 周进度流水线的运行期产物（决策 JSON、任务说明、ui_check 日志、PR 正文草稿）----
+.artifacts/
