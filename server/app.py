@@ -440,6 +440,19 @@ def reminders_report(device_mac: str | None = None, conn=Depends(get_conn)):
             "report": remind.report(conn, device_mac=mac)}
 
 
+@app.get("/api/v1/reminders/increment")
+def reminders_increment(device_mac: str | None = None, conn=Depends(get_conn)):
+    """第12周（补齐）：多源交互增量 —— 本轮相对上一轮新增/消失的事实。"""
+    return {"ok": True, **remind.increment(conn, device_mac)}
+
+
+# ============================================================ 第13周：运行位置清单
+@app.get("/api/v1/capability")
+def capability_get(conn=Depends(get_conn)):
+    """哪些功能在设备端/边缘/服务器/外部运行，断网后还剩什么（可查询的事实）。"""
+    return capability.inventory(conn)
+
+
 # ============================================================ 第2周：远程采集指令
 #
 # 两类调用方，鉴权口径不同，理由也不同：
@@ -970,9 +983,6 @@ def voice_context(context_id: str, conn=Depends(get_conn)):
 
 
 # ============================================================ 第3周：按键事件
-# 板上按键 → POST /api/v1/button（板端上报，X-Ingest-Token）
-# Web 端 → GET /button 列表 + POST /button/{id}/respond（CONTROL_TOKEN，复用指令通道下发 notify）
-
 class ButtonPressIn(BaseModel):
     device_mac: str
     boot_id: str
@@ -1024,12 +1034,6 @@ def button_respond(event_id: int, payload: RespondIn, request: Request,
                           created_by=request.client.host if request.client else "web",
                           note=payload.note)
     return {"ok": True, "event": row}
-
-
-# ============================================================ 第13周：运行位置清单
-@app.get("/api/v1/capability")
-def capability_get():
-    return capability.capability()
 
 
 # ============================================================ 第14周：离线状态

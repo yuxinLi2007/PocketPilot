@@ -48,7 +48,7 @@ def test_capability_local_vs_network(client):
     # 板端功能必须包含在 local 中
     assert "sensors" in local
     assert "button" in local
-    assert "stream_loop" in local
+    assert "stream" in local
     # LLM/Voice/Vision 是 network 依赖
     assert "llm" in network or "asr" in network
 

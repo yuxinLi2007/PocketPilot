@@ -1,97 +1,118 @@
-"""第13周：目标端推理连接 —— 运行位置清单与本地/联网能力路由。
+"""第13周：运行位置清单 + 本地/联网能力表（设备端 / 近端边缘 / 服务器 / 外部）。
 
-设计口径：
-  - 不预设大语言/语音/VLM在微控制器上运行：如实标注各功能运行位置
-  - 区分"联网增强"与"本地基础反馈"：关键能力不可用时提供降级操作
-  - 运行位置清单可编程查询：供界面与状态回答实时展示
+本周问题的落点：「哪些功能在设备端运行，哪些依赖网络，断开外网后还能完成什么」。
+本模块把答案做成可查询的事实（而不是文档里的一句声明）：
+
+  - 每一项功能给出 location：device（板端）/ edge（近端边缘，含本机浏览器与本地规则推理）
+    / server（服务端）/ external（外部云服务）；
+  - available 反映"此刻是否真的可用"（外部服务未配置就是 False，不假装在线）；
+  - 本地推理明确标注 target_device=pending：近端边缘验证 ≠ 端侧模型验收；
+  - perf 给的是**实测**耗时（local_infer 每次推理落库），不是估算值。
 """
 
 import os
+import time
 
-# 各模块的默认运行位置：device（板端）/ edge（近端边缘）/ server（服务器）/ external（外部服务）
-DEFAULT_LOCATIONS = {
-    "sensors":     "device",      # 加速度计/麦克风 — 板端 I2C/I2S 原生采集
-    "ntp":         "device",      # 时间同步 — 板端 SNTP 查询
-    "stream_loop": "device",      # 连续采样+环形缓冲 — 板端主循环
-    "ingest":      "server",      # 数据入库 — 服务端 FastAPI
-    "trust_time":  "server",      # 时间戳可信度派生 — 服务端 db.trust_level
-    "commands":    "server",      # 指令状态机 — 服务端 commands.py
-    "command_exec":"device",      # 指令领取/解析/采集 — 板端 command.cpp
-    "button":      "device",      # 物理按键+LED 反馈 — 板端 GPIO，离线可用
-    "assistant":   "server",      # 自然语言解析 — 服务端 + LLM 外部调用
-    "llm":         "external",    # 语言模型 — 外部 OpenAI-compatible API
-    "asr":         "external",    # 语音识别 — 外部 API（不能板上运行）
-    "tts":         "external",    # 语音合成 — 外部 API
-    "vision":      "external",    # 视觉推理 — 外部模型（或近端边缘）
-    "ui":          "edge",        # Web 界面 — 浏览器端（可本地 file:// 直开）
-    "reminders":   "server",      # 提醒偏好与去重 — 服务端 remind.py
-    "offline_buf": "device",      # 离线排队 — 板端按键队列/环形缓冲（复用已有）
-}
-
-# 环境变量可覆盖位置（如 VISION_BASE_URL 未配置：端侧推理未就绪 → "unavailable"）
-# 外部服务未配置时标记为 unavailable，而不是假装在运行
-EXTERNAL_SERVICES = {
-    "llm":    ("LLM_BASE_URL",    "语言模型"),
-    "asr":    ("VOICE_ASR_URL",   "语音识别"),
-    "tts":    ("VOICE_TTS_URL",   "语音合成"),
-    "vision": ("VISION_BASE_URL", "视觉推理"),
-}
+import local_infer
+import vision
 
 
-def capability() -> dict:
-    """运行位置清单 + 各能力的可用状态。
+def now_ms():
+    return int(time.time() * 1000)
 
-    返回 { manifest: [{function, location, available, reason}],
-            local_capabilities: [...离线仍可用...],
-            network_capabilities: [...需网络...] }
-    """
-    manifest = []
-    for func, loc in DEFAULT_LOCATIONS.items():
-        avail = True
-        reason = ""
-        if loc == "external":
-            env_key, label = EXTERNAL_SERVICES.get(func, (None, func))
-            if env_key and not os.environ.get(env_key, "").strip():
-                avail = False
-                reason = "%s 未配置（%s）" % (label, env_key)
-            elif func == "vision":
-                # 视觉推理可配置为近端边缘（有 VISION_BASE_URL 时仍按所在机器标注）
-                if os.environ.get("VISION_BASE_URL", "").strip():
-                    reason = "已配置（走 %s）" % os.environ["VISION_BASE_URL"][:60]
-        elif loc == "edge":
-            reason = "浏览器端渲染，可本地 file:// 直开" if func == "ui" else ""
-        elif loc == "device":
-            reason = "板端原生采集，离线可用"
-        manifest.append({
-            "function": func,
-            "location": loc,
-            "available": avail,
-            "reason": reason,
-        })
 
-    local = [m for m in manifest if m["location"] == "device" and m["available"]]
-    network = [m for m in manifest if m["location"] in ("server", "external")]
+def _ext(url_env):
+    return bool(os.environ.get(url_env, "").strip())
+
+
+def _vision_engine():
+    try:
+        return vision._pick_engine()
+    except Exception:  # pragma: no cover - 防守
+        return "replay"
+
+
+def inventory(conn=None):
+    """运行位置清单 + 本地/联网能力表。"""
+    engine = _vision_engine()
+    vision_loc = {"external": "external", "local": "edge",
+                  "replay": "edge"}[engine]
+
+    rows = [
+        # ---- 板端（device）：断网仍可用 ----
+        ("sensors", "device", True, "QMA6100P 加速度 + I2S 声压级，板端原生采集"),
+        ("stream", "device", True, "采样循环 + 240 样本环形缓冲 + 丢弃计数"),
+        ("button", "device", True, "按键消抖 + LED 物理反馈（本地确认不等网络）"),
+        ("ntp", "device", True, "板端 SNTP 查询；无网络时同步年龄如实增长"),
+        # ---- 近端边缘（edge）----
+        ("ui", "edge", True, "浏览器渲染；file:// 直开自动连本机服务端"),
+        ("local_infer", "edge", local_infer.available(),
+         "本地规则基线（亮度/对比度/边缘能量）；非模型，目标设备验收待补"),
+        # ---- 服务端（server）----
+        ("ingest", "server", True, "入库鉴权 + 溯源字段 + 可信度派生"),
+        ("command_sm", "server", True, "指令状态机（含绝对窗口上限）"),
+        ("snapshots", "server", True, "按需图像、终态守卫、最少保留"),
+        ("reminders", "server", True, "提醒门/去重/冷却/偏好回退（第12周）"),
+        ("offline", "server", True, "在线/离线判定与丢样累计"),
+        # ---- 外部服务（external）----
+        ("llm", "external", _ext("LLM_BASE_URL"),
+         "语言模型意图解析；未配置时降级到确定性关键字规则"),
+        ("asr", "external", _ext("VOICE_ASR_URL"), "语音识别；未配置返回明确错误码"),
+        ("tts", "external", _ext("VOICE_TTS_URL"), "语音合成；未配置返回明确错误码"),
+        ("vision_model", "external", _ext("VISION_BASE_URL"),
+         "外部视觉模型；未配置时由本地规则基线/回放接管并如实标注"),
+    ]
+
+    manifest = [
+        {"function": fn, "location": loc, "available": bool(avail),
+         "detail": detail,
+         "target_device": "pending" if fn == "local_infer" else None}
+        for fn, loc, avail, detail in rows
+    ]
+
+    local = [m["function"] for m in manifest
+             if m["location"] in ("device", "edge") and m["available"]]
+    network = [m["function"] for m in manifest
+               if m["location"] in ("server", "external")]
+    unavailable = [m["function"] for m in manifest if not m["available"]]
+
+    perf = None
+    if conn is not None:
+        try:
+            perf = local_infer.perf(conn)
+        except Exception:  # pragma: no cover
+            perf = None
 
     return {
         "ok": True,
         "version": "week13-r1",
+        "server_time_ms": now_ms(),
+        "vision_engine": engine,
+        "vision_location": vision_loc,
+        "target_device_acceptance": "pending",
         "manifest": manifest,
-        "local_count": len(local),
-        "network_count": len(network),
-        "local_capabilities": [m["function"] for m in local],
-        "network_capabilities": [m["function"] for m in network],
-        "answer": _answer(manifest),
+        "local_capabilities": local,
+        "network_capabilities": network,
+        "unavailable": unavailable,
+        "perf": {"local_infer": perf},
+        "answer": _answer(engine, local, unavailable, perf),
     }
 
 
-def _answer(manifest) -> str:
-    unavail = [m for m in manifest if not m["available"]]
-    if unavail:
-        names = "、".join(m["function"] for m in unavail)
-        return ("运行位置清单（规则版本 week13-r1）：%d 项功能分布在设备端/边缘/服务器/外部服务。"
-                "以下外部服务未配置：%s——相关能力不可用，系统降级到本地基础反馈；"
-                "关闭外网后板端采集/按键/LED/本地反馈仍运行。"
-                % (len(manifest), names))
-    return ("运行位置清单（规则版本 week13-r1）：%d 项功能分布在设备端/边缘/服务器/外部服务。"
-            "关闭外网后板端采集/按键/LED/本地反馈仍运行，仅联网增强功能（LLM/Voice/Vision）不可用。"
-            % len(manifest))
+def _answer(engine, local, unavailable, perf):
+    eng = {"external": "外部真实模型", "local": "本地规则基线（近端边缘，非模型）",
+           "replay": "回放标注（非真实推理）"}.get(engine, engine)
+    parts = [
+        "运行位置清单（规则版本 week13-r1）：%d 项本地能力在断网后仍可用（%s）。"
+        % (len(local), "、".join(local)),
+        "当前视觉推理引擎：%s。" % eng,
+    ]
+    if engine == "local":
+        parts.append("注意：这是近端边缘验证，不是端侧模型验收；目标设备验收待补。")
+    if unavailable:
+        parts.append("以下外部能力未配置、当前不可用：%s（系统已降级，不假装在线）。"
+                     % "、".join(unavailable))
+    if perf and perf.get("count"):
+        parts.append("本地推理实测耗时：p50 %s ms / p95 %s ms（样本 %d）。"
+                     % (perf.get("p50_ms"), perf.get("p95_ms"), perf.get("count")))
+    return "".join(parts)

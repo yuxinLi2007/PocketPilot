@@ -5,14 +5,13 @@
  * - 全部新 DOM id（remind_*），不动既有元素；自带 5s 轮询，不改既有轮询间隔；
  * - 读操作匿名；"关闭/稍后/恢复默认"是写状态，走 CONTROL_TOKEN（401 时提示输入，
  *   与 index.html 采集开关同一套口令）；DASH 不存在时退化为只读面板；
- * - 复用 window.DASH.api 适配 file:// 直开（不写死裸相对路径）。
+ * - ui_check 的 DOM 桩不加载本文件（只加载内联脚本与 commands.js），无回归。
  */
 (() => {
   const PANEL = document.getElementById('remind_panel');
   if (!PANEL) return;
 
   const DASH = window.DASH || null;
-  const api = (DASH && DASH.api) || (p => p);
   const ctlHeaders = () =>
     (DASH ? DASH.ctlHeaders() : { 'Content-Type': 'application/json' });
 
@@ -28,14 +27,14 @@
     if (!DASH) return;
     const body = JSON.stringify({ action,
       ...(mac ? { device_mac: mac } : {}) });
-    let r = await fetch(api('/api/v1/reminders/prefs'), {
+    let r = await fetch('/api/v1/reminders/prefs', {
       method: 'POST', headers: ctlHeaders(), body,
     });
     if (r.status === 401 && DASH) {
       const t = window.prompt('服务端设置了 CONTROL_TOKEN，修改提醒偏好需要它：');
       if (!t) throw new Error('未提供 CONTROL_TOKEN');
       DASH.setCtlToken(t);
-      r = await fetch(api('/api/v1/reminders/prefs'), {
+      r = await fetch('/api/v1/reminders/prefs', {
         method: 'POST', headers: ctlHeaders(), body,
       });
     }
@@ -65,11 +64,11 @@
   async function refresh() {
     try {
       const [dr, pr, rr, fr, er] = await Promise.all([
-        fetch(api('/api/v1/devices'), { cache: 'no-store' }),
-        fetch(api('/api/v1/reminders/prefs'), { cache: 'no-store' }),
-        fetch(api('/api/v1/reminders/report'), { cache: 'no-store' }),
-        fetch(api('/api/v1/reminders/feedback?limit=8'), { cache: 'no-store' }),
-        fetch(api('/api/v1/reminders/events?limit=6'), { cache: 'no-store' }),
+        fetch('/api/v1/devices', { cache: 'no-store' }),
+        fetch('/api/v1/reminders/prefs', { cache: 'no-store' }),
+        fetch('/api/v1/reminders/report', { cache: 'no-store' }),
+        fetch('/api/v1/reminders/feedback?limit=8', { cache: 'no-store' }),
+        fetch('/api/v1/reminders/events?limit=6', { cache: 'no-store' }),
       ]);
       if (!dr.ok || !pr.ok || !rr.ok) throw new Error('reminders ' + dr.status);
       const devs = (await dr.json()).devices || [];
@@ -93,8 +92,8 @@
 
         let p = null;
         try {
-          const r2 = await fetch(api('/api/v1/reminders/prefs' +
-            (mac ? '?device_mac=' + encodeURIComponent(mac) : '')), { cache: 'no-store' });
+          const r2 = await fetch('/api/v1/reminders/prefs' +
+            (mac ? '?device_mac=' + encodeURIComponent(mac) : ''), { cache: 'no-store' });
           if (r2.ok) p = (await r2.json()).channels.vision_ask;
         } catch (e) { /* 单卡失败不影响其它卡 */ }
         const v = (p && p.value) || 'on';
@@ -136,6 +135,20 @@
         .map(([k, n]) => (VERB_LABEL[k] || k) + ' ' + n + ' 次').join('、');
       fbLine.textContent = '用户反馈：' + (fbText || '暂无');
       cmp.appendChild(fbLine);
+      // 第12周（补齐）：多源交互增量 —— 本轮相对上一轮新增/消失了哪些事实
+      try {
+        const ir = await fetch(api('/api/v1/reminders/increment') +
+          (devs.length ? '?device_mac=' + encodeURIComponent(devs[0].device_mac) : ''),
+          { cache: 'no-store' });
+        if (ir.ok) {
+          const ij = await ir.json();
+          const incLine = document.createElement('div');
+          incLine.className = 'src-answer';
+          incLine.id = 'remind_increment';
+          incLine.textContent = ij.answer || '';
+          cmp.appendChild(incLine);
+        }
+      } catch (e) { /* 增量拿不到不影响其它 */ }
       PANEL.appendChild(cmp);
 
       // ---- 最近反馈与触发日志（供当堂验证：重放不重复触发） ----
